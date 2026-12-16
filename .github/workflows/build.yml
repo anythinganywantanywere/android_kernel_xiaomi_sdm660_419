@@ -1,0 +1,321 @@
+name: Kernel Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: 'Defconfig to build'
+        required: false
+        default: 'vendor/whyred-perf_defconfig'
+        type: choice
+        options:
+          - vendor/whyred-perf_defconfig
+          - vendor/tulip-perf_defconfig
+          - vendor/lavender-perf_defconfig
+      local_version:
+        description: 'Local version (empty = keep defconfig default)'
+        required: false
+        default: ''
+      lto_mode:
+        description: 'LTO mode'
+        required: false
+        default: 'thin'
+        type: choice
+        options:
+          - thin
+          - full
+          - none
+      artifact_scope:
+        description: 'What to upload as artifact'
+        required: false
+        default: 'ringkas'
+        type: choice
+        options:
+          - ringkas   # boot folder only
+          - lengkap   # whole out/ folder
+
+env:
+  KERNEL_DIR: ${{ github.workspace }}/kernel
+  TC_DIR: ${{ github.workspace }}/toolchain/aosp-clang
+  OUT_DIR: ${{ github.workspace }}/kernel/out
+  AOSP_CLANG_TAG: r639965
+  AOSP_CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+  CUSTOM_CFLAGS: "-march=armv8-a -mno-outline"
+  BAKASU_VERSION: v4.2.0-rc3
+  NOMOUNT_VERSION: v2.3.1
+  # Uncomment to force a custom build date. Left commented, the kernel
+  # just uses the real timestamp from the runner.
+  # KBUILD_BUILD_TIMESTAMP="Sun June 21 16:02:52 WIB 2026"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350  # free runners cap at 6h, leave some margin
+
+    steps:
+      - name: Checkout kernel source
+        uses: actions/checkout@v6
+        with:
+          path: kernel
+
+      # Kernel + toolchain + ccache gets close to the ~14GB free on the runner,
+      # so print disk usage up front to spot problems early.
+      - name: Check free disk
+        run: df -h /
+
+      # Swap is always on: 8G for full LTO, 4G otherwise.
+      # To skip it for thin/none only, add this under the step name:
+      #   if: ${{ (github.event.inputs.lto_mode || 'thin') == 'full' }}
+      # To drop swap completely, comment out the whole step.
+      - name: Setup extra swap
+        run: |
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+
+          if [ "$LTO_MODE" = "full" ]; then
+            SWAP_SIZE="8G"
+          else
+            SWAP_SIZE="4G"
+          fi
+
+          echo "Adding ${SWAP_SIZE} swap (LTO mode: ${LTO_MODE})..."
+          sudo fallocate -l "$SWAP_SIZE" /swapfile_ci
+          sudo chmod 600 /swapfile_ci
+          sudo mkswap /swapfile_ci
+          sudo swapon /swapfile_ci
+          free -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison flex libssl-dev libelf-dev \
+            build-essential zip curl git python3 \
+            python-is-python3 ccache llvm lld \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      # Cache the toolchain so we don't re-download it every run
+      - name: Cache AOSP Clang toolchain
+        id: cache-toolchain
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.TC_DIR }}
+          key: aosp-clang-${{ env.AOSP_CLANG_TAG }}
+
+      - name: Download AOSP Clang toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$TC_DIR"
+          curl -L --fail --retry 5 --retry-delay 10 --retry-all-errors \
+            "${AOSP_CLANG_URL}/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source/clang-${AOSP_CLANG_TAG}.tar.gz" \
+            -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C "$TC_DIR"
+          rm -f /tmp/clang.tar.gz
+          test -x "$TC_DIR/bin/clang" || { echo "clang not found after extract"; exit 1; }
+
+      # ccache makes follow-up builds a lot faster
+      - name: Cache ccache
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-${{ env.AOSP_CLANG_TAG }}-${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.AOSP_CLANG_TAG }}-${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}-
+
+      - name: Setup ccache
+        run: |
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          export CCACHE_DIR="$HOME/.ccache"
+          ccache -M 5G
+          ccache -z
+
+      - name: Setup toolchain PATH
+        run: echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain info
+        run: |
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-readelf llvm-size; do
+            p=$(command -v "$t") || { echo "::error::$t not found"; exit 1; }
+            case "$p" in
+              "$TC_DIR"/*) ;;
+              *) echo "::warning::$t is not from AOSP clang: $p" ;;
+            esac
+          done
+          clang --version
+          ld.lld --version
+          echo 'int main(void){return 0;}' > /tmp/t.c
+          clang --target=aarch64-linux-gnu $CUSTOM_CFLAGS -Werror=unknown-warning-option -c /tmp/t.c -o /tmp/t64.o
+          clang --target=arm-linux-gnueabi -c /tmp/t.c -o /tmp/t32.o
+
+      # Artifact name: kernel-4.19-<branch>-<run number>-<date>
+      # e.g. kernel-4.19-cp-st-7-22062026
+      # Slashes in branch names become "-" (artifact names can't have "/").
+      # Runs with always() and sits before the build so the log upload
+      # still gets a proper name when the build fails.
+      - name: Prepare artifact name
+        id: meta
+        if: always()
+        run: |
+          BRANCH_NAME="${{ github.ref_name }}"
+          BRANCH_SAFE="${BRANCH_NAME//\//-}"
+          TANGGAL=$(date +'%d%m%Y')
+          echo "artifact_name=kernel-4.19-${BRANCH_SAFE}-${{ github.run_number }}-${TANGGAL}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup BakaSU & NoMount
+        run: |
+          set -euo pipefail
+          cd "$KERNEL_DIR"
+
+          # KernelSU (BakaSU), version pinned via tag
+          curl -LSs --fail --retry 5 --retry-delay 5 \
+            "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" \
+            -o /tmp/bakasu-setup.sh
+          bash /tmp/bakasu-setup.sh "$BAKASU_VERSION"
+
+          # NoMount, version pinned via tag
+          curl -LSs --fail --retry 5 --retry-delay 5 \
+            "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" \
+            -o /tmp/nomount-setup.sh
+          bash /tmp/nomount-setup.sh "$NOMOUNT_VERSION"
+
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          {
+            echo "CONFIG_NOMOUNT=y"
+            echo "CONFIG_AUDIT=y"
+          } >> "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
+
+          echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
+
+      - name: Build kernel
+        id: build
+        env:
+          LOCAL_VERSION: ${{ github.event.inputs.local_version }}
+        run: |
+          START_TIME=$(date +%s)
+
+          cd "$KERNEL_DIR"
+          mkdir -p "$OUT_DIR"
+
+          DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
+          LTO_MODE="${{ github.event.inputs.lto_mode || 'thin' }}"
+
+          TOOLCHAIN_ARGS=(
+            ARCH=arm64
+            CC="ccache clang"
+            HOSTCC="ccache clang"
+            HOSTCXX="ccache clang++"
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            READELF=llvm-readelf
+            OBJSIZE=llvm-size
+            LLVM=1
+            LLVM_IAS=1
+            KBUILD_BUILD_USER=rexsfx
+            KBUILD_BUILD_HOST=localhost
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            KCFLAGS="$CUSTOM_CFLAGS"
+          )
+
+          if [ "$LTO_MODE" != "none" ]; then
+            TOOLCHAIN_ARGS+=(LTO="$LTO_MODE")
+          fi
+
+          # Only override the timestamp if KBUILD_BUILD_TIMESTAMP is set in env above
+          if [ -n "${KBUILD_BUILD_TIMESTAMP:-}" ]; then
+            TOOLCHAIN_ARGS+=(KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP")
+          fi
+
+          echo "=== Defconfig: $DEFCONFIG | LTO: $LTO_MODE ==="
+
+          LOG_FILE="${{ github.workspace }}/build.log"
+
+          make O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" "$DEFCONFIG" 2>&1 | tee "$LOG_FILE"
+
+          if [ -n "$LOCAL_VERSION" ]; then
+            ./scripts/config --file "$OUT_DIR/.config" --set-str LOCALVERSION "$LOCAL_VERSION"
+          fi
+
+          make -j"$(nproc --all)" O="$OUT_DIR" "${TOOLCHAIN_ARGS[@]}" 2>&1 | tee -a "$LOG_FILE"
+          BUILD_EXIT=${PIPESTATUS[0]}
+
+          ccache -s | tee -a "$LOG_FILE"
+
+          END_TIME=$(date +%s)
+          DURATION=$((END_TIME - START_TIME))
+          MIN=$((DURATION / 60))
+          SEC=$((DURATION % 60))
+
+          echo "-----------------------------------------------------"
+          echo "Total build time: ${MIN} min ${SEC} sec"
+          echo "-----------------------------------------------------"
+
+          # Expose as step outputs for the summary step
+          echo "duration_min=${MIN}" >> "$GITHUB_OUTPUT"
+          echo "duration_sec=${SEC}" >> "$GITHUB_OUTPUT"
+          echo "defconfig=${DEFCONFIG}" >> "$GITHUB_OUTPUT"
+          echo "lto_mode=${LTO_MODE}" >> "$GITHUB_OUTPUT"
+          echo "local_version=${LOCAL_VERSION:-defconfig default}" >> "$GITHUB_OUTPUT"
+
+          exit "$BUILD_EXIT"
+
+      - name: Verify build output
+        run: |
+          if [ -f "$OUT_DIR/arch/arm64/boot/Image.gz-dtb" ] || [ -f "$OUT_DIR/arch/arm64/boot/Image.gz" ]; then
+            echo "BUILD OK"
+          else
+            echo "BUILD FAILED - Image.gz not found"
+            exit 1
+          fi
+
+      # "ringkas" uploads just out/arch/arm64/boot (Image, Image.gz,
+      # Image.gz-dtb and the dts .dtb files).
+      # "lengkap" uploads all of out/ like a local build (vmlinux, System.map,
+      # every .o...). Can be several GB, so the upload is slower.
+      - name: Upload kernel image (ringkas - boot folder)
+        if: ${{ (github.event.inputs.artifact_scope || 'ringkas') == 'ringkas' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}
+          path: ${{ env.OUT_DIR }}/arch/arm64/boot
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload kernel build (lengkap - whole out folder)
+        if: ${{ github.event.inputs.artifact_scope == 'lengkap' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-out
+          path: ${{ env.OUT_DIR }}
+          if-no-files-found: warn
+          retention-days: 7
+
+      # Always runs, pass or fail, so there's a log to read when something breaks.
+      # Kept separate from the kernel artifact.
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.meta.outputs.artifact_name }}-log
+          path: ${{ github.workspace }}/build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Build summary
+        if: always()
+        run: |
+          {
+            echo "## Kernel Build Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Defconfig | \`${{ steps.build.outputs.defconfig }}\` |"
+            echo "| LTO mode | \`${{ steps.build.outputs.lto_mode }}\` |"
+            echo "| Local version | \`${{ steps.build.outputs.local_version }}\` |"
+            echo "| Build time | **${{ steps.build.outputs.duration_min }} min ${{ steps.build.outputs.duration_sec }} sec** |"
+            echo "| Status | ${{ job.status }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
