@@ -256,9 +256,12 @@ static ssize_t kcal_enable_store(struct device *dev,
 	struct kcal_lut_data *lut_data = dev_get_drvdata(dev);
 
 	r = kstrtoint(buf, 10, &kcal_enable);
-	if ((r) || (kcal_enable != 0 && kcal_enable != 1) ||
-		(lut_data->enable == kcal_enable))
+	if ((r) || (kcal_enable != 0 && kcal_enable != 1))
 		return -EINVAL;
+
+	/* Writing the current value again is not an error. */
+	if (lut_data->enable == kcal_enable)
+		return count;
 
 	lut_data->enable = kcal_enable;
 
@@ -381,14 +384,14 @@ static ssize_t kcal_cont_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%d\n", lut_data->cont);
 }
 
-static DEVICE_ATTR(kcal, S_IWUSR | S_IRUGO, kcal_show, kcal_store);
-static DEVICE_ATTR(kcal_min, S_IWUSR | S_IRUGO, kcal_min_show, kcal_min_store);
-static DEVICE_ATTR(kcal_enable, S_IWUSR | S_IRUGO, kcal_enable_show,
+static DEVICE_ATTR(kcal, S_IRUGO | S_IWUSR | S_IWGRP, kcal_show, kcal_store);
+static DEVICE_ATTR(kcal_min, S_IRUGO | S_IWUSR | S_IWGRP, kcal_min_show, kcal_min_store);
+static DEVICE_ATTR(kcal_enable, S_IRUGO | S_IWUSR | S_IWGRP, kcal_enable_show,
 	kcal_enable_store);
-static DEVICE_ATTR(kcal_sat, S_IWUSR | S_IRUGO, kcal_sat_show, kcal_sat_store);
-static DEVICE_ATTR(kcal_hue, S_IWUSR | S_IRUGO, kcal_hue_show, kcal_hue_store);
-static DEVICE_ATTR(kcal_val, S_IWUSR | S_IRUGO, kcal_val_show, kcal_val_store);
-static DEVICE_ATTR(kcal_cont, S_IWUSR | S_IRUGO, kcal_cont_show,
+static DEVICE_ATTR(kcal_sat, S_IRUGO | S_IWUSR | S_IWGRP, kcal_sat_show, kcal_sat_store);
+static DEVICE_ATTR(kcal_hue, S_IRUGO | S_IWUSR | S_IWGRP, kcal_hue_show, kcal_hue_store);
+static DEVICE_ATTR(kcal_val, S_IRUGO | S_IWUSR | S_IWGRP, kcal_val_show, kcal_val_store);
+static DEVICE_ATTR(kcal_cont, S_IRUGO | S_IWUSR | S_IWGRP, kcal_cont_show,
 	kcal_cont_store);
 
 static int kcal_ctrl_probe(struct platform_device *pdev)

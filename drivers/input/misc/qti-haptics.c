@@ -22,6 +22,9 @@
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
+#ifdef CONFIG_ANDROID_TIMED_OUTPUT
+#include "../../staging/android/timed_output.h"
+#endif
 
 enum actutor_type {
 	ACT_LRA,
@@ -212,6 +215,10 @@ struct qti_hap_chip {
 	struct hrtimer			stop_timer;
 	struct hrtimer			hap_disable_timer;
 	struct dentry			*hap_debugfs;
+#ifdef CONFIG_ANDROID_TIMED_OUTPUT
+	struct timed_output_dev	timed_dev;
+	bool			timed_dev_registered;
+#endif
 	spinlock_t			bus_lock;
 	ktime_t				last_sc_time;
 	int				play_irq;
@@ -497,6 +504,127 @@ static int qti_haptics_config_vmax(struct qti_hap_chip *chip, int vmax_mv)
 
 	return rc;
 }
+
+#ifdef CONFIG_ANDROID_TIMED_OUTPUT
+/*
+ * DeviceSettings looks for the vibration strength knob at
+ * /sys/class/timed_output/vibrator/vtg_level, which only the old
+ * qpnp-haptic driver provided. Expose the same nodes here, backed by
+ * vmax_mv_override, so the setting works on qti-haptics devices.
+ * Playback itself still goes through the input force-feedback device;
+ * the timed_output enable node is a no-op.
+ */
+static ssize_t qti_haptics_vtg_level_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct timed_output_dev *timed_dev = dev_get_drvdata(dev);
+	struct qti_hap_chip *chip = container_of(timed_dev,
+			struct qti_hap_chip, timed_dev);
+	int vmax_mv = vmax_mv_override ? vmax_mv_override :
+			chip->config.vmax_mv;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", vmax_mv);
+}
+
+static ssize_t qti_haptics_vtg_level_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct timed_output_dev *timed_dev = dev_get_drvdata(dev);
+	struct qti_hap_chip *chip = container_of(timed_dev,
+			struct qti_hap_chip, timed_dev);
+	int data, rc;
+
+	rc = kstrtoint(buf, 10, &data);
+	if (rc)
+		return rc;
+	if (data < 0)
+		return -EINVAL;
+	if (data > HAP_VMAX_MV_MAX)
+		data = HAP_VMAX_MV_MAX;
+
+	/* Zero clears the override and restores the DT default. */
+	vmax_mv_override = data;
+	rc = qti_haptics_config_vmax(chip, chip->config.vmax_mv);
+	if (rc)
+		return rc;
+
+	return count;
+}
+
+/*
+ * Mode 0666 on purpose: the nodes are created root-owned and the ROM
+ * init scripts do not chown them, so DeviceSettings (system) can only
+ * write with o+w. DEVICE_ATTR cannot express that, as
+ * VERIFY_OCTAL_PERMISSIONS rejects world-writable attributes.
+ */
+static struct device_attribute dev_attr_vtg_level = {
+	.attr = { .name = "vtg_level", .mode = 0666 },
+	.show = qti_haptics_vtg_level_show,
+	.store = qti_haptics_vtg_level_store,
+};
+static struct device_attribute dev_attr_vmax_mv = {
+	.attr = { .name = "vmax_mv", .mode = 0666 },
+	.show = qti_haptics_vtg_level_show,
+	.store = qti_haptics_vtg_level_store,
+};
+
+static struct attribute *qti_haptics_timed_attrs[] = {
+	&dev_attr_vtg_level.attr,
+	&dev_attr_vmax_mv.attr,
+	NULL,
+};
+
+static const struct attribute_group qti_haptics_timed_group = {
+	.attrs = qti_haptics_timed_attrs,
+};
+
+static void qti_haptics_timed_enable(struct timed_output_dev *sdev,
+		int timeout)
+{
+}
+
+static int qti_haptics_timed_get_time(struct timed_output_dev *sdev)
+{
+	return 0;
+}
+
+static void qti_haptics_register_timed_dev(struct qti_hap_chip *chip)
+{
+	int rc;
+
+	chip->timed_dev.name = "vibrator";
+	chip->timed_dev.enable = qti_haptics_timed_enable;
+	chip->timed_dev.get_time = qti_haptics_timed_get_time;
+
+	rc = timed_output_dev_register(&chip->timed_dev);
+	if (rc < 0) {
+		dev_warn(chip->dev, "timed_output registration failed, rc=%d\n",
+				rc);
+		return;
+	}
+
+	rc = sysfs_create_group(&chip->timed_dev.dev->kobj,
+			&qti_haptics_timed_group);
+	if (rc < 0) {
+		dev_warn(chip->dev, "timed_output sysfs failed, rc=%d\n", rc);
+		timed_output_dev_unregister(&chip->timed_dev);
+		return;
+	}
+
+	chip->timed_dev_registered = true;
+}
+
+static void qti_haptics_unregister_timed_dev(struct qti_hap_chip *chip)
+{
+	if (!chip->timed_dev_registered)
+		return;
+
+	sysfs_remove_group(&chip->timed_dev.dev->kobj,
+			&qti_haptics_timed_group);
+	timed_output_dev_unregister(&chip->timed_dev);
+	chip->timed_dev_registered = false;
+}
+#endif
 
 static int qti_haptics_config_wf_src(struct qti_hap_chip *chip,
 						enum wf_src src)
@@ -2026,6 +2154,9 @@ static int qti_haptics_probe(struct platform_device *pdev)
 	}
 
 	dev_set_drvdata(chip->dev, chip);
+#ifdef CONFIG_ANDROID_TIMED_OUTPUT
+	qti_haptics_register_timed_dev(chip);
+#endif
 #ifdef CONFIG_DEBUG_FS
 	rc = qti_haptics_add_debugfs(chip);
 	if (rc < 0)
@@ -2042,6 +2173,9 @@ static int qti_haptics_remove(struct platform_device *pdev)
 {
 	struct qti_hap_chip *chip = dev_get_drvdata(&pdev->dev);
 
+#ifdef CONFIG_ANDROID_TIMED_OUTPUT
+	qti_haptics_unregister_timed_dev(chip);
+#endif
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(chip->hap_debugfs);
 #endif
