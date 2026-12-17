@@ -16,6 +16,14 @@ on:
         description: 'Local version (empty = keep defconfig default)'
         required: false
         default: ''
+      ksu_source:
+        description: 'KernelSU source'
+        required: false
+        default: 'resukisu'
+        type: choice
+        options:
+          - resukisu   # anythinganywantanywere/Re-KernelSUxx
+          - bakasu     # Baka-SU/BakaSU pinned tag
       lto_mode:
         description: 'LTO mode'
         required: false
@@ -160,22 +168,42 @@ jobs:
           TANGGAL=$(date +'%d%m%Y')
           echo "artifact_name=kernel-4.19-${BRANCH_SAFE}-${{ github.run_number }}-${TANGGAL}" >> "$GITHUB_OUTPUT"
 
-      - name: Setup BakaSU & NoMount
+      - name: Setup KernelSU & NoMount
         run: |
           set -euo pipefail
           cd "$KERNEL_DIR"
 
-          # KernelSU (BakaSU), version pinned via tag
-          curl -LSs --fail --retry 5 --retry-delay 5 \
-            "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" \
-            -o /tmp/bakasu-setup.sh
-          bash /tmp/bakasu-setup.sh "$BAKASU_VERSION"
+          KSU_SOURCE="${{ github.event.inputs.ksu_source || 'resukisu' }}"
 
-          # NoMount, version pinned via tag
+          if [ "$KSU_SOURCE" = "resukisu" ]; then
+            # Re-KernelSUxx: clone straight into the KernelSU submodule path.
+            # drivers/kernelsu and the Makefile/Kconfig entries are already
+            # committed in this tree.
+            rm -rf KernelSU
+            git clone --depth=1 -b "${KSU_BRANCH:-alpha}" \
+              https://github.com/anythinganywantanywere/Re-KernelSUxx.git KernelSU
+            test -d KernelSU/kernel || { echo "::error::Re-KernelSUxx clone missing kernel/"; exit 1; }
+            ln -sfn ../KernelSU/kernel drivers/kernelsu
+            grep -q "kernelsu" drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+            grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || \
+              sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          else
+            # KernelSU (BakaSU), version pinned via tag
+            curl -LSs --fail --retry 5 --retry-delay 5 \
+              "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" \
+              -o /tmp/bakasu-setup.sh
+            bash /tmp/bakasu-setup.sh "$BAKASU_VERSION"
+          fi
+
+          # NoMount, version pinned via tag. The submodule path is an empty
+          # directory on a fresh checkout, and the setup script would run
+          # its git commands against the kernel repo if it stays there.
+          rm -rf NoMount
           curl -LSs --fail --retry 5 --retry-delay 5 \
             "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" \
             -o /tmp/nomount-setup.sh
           bash /tmp/nomount-setup.sh "$NOMOUNT_VERSION"
+          test -f fs/nomount/nomount.c || { echo "::error::NoMount setup incomplete"; exit 1; }
 
           DEFCONFIG="${{ github.event.inputs.defconfig || 'vendor/whyred-perf_defconfig' }}"
           {
@@ -183,7 +211,7 @@ jobs:
             echo "CONFIG_AUDIT=y"
           } >> "$KERNEL_DIR/arch/arm64/configs/$DEFCONFIG"
 
-          echo "BakaSU: $BAKASU_VERSION | NoMount: $NOMOUNT_VERSION"
+          echo "KernelSU: $KSU_SOURCE | NoMount: $NOMOUNT_VERSION"
 
       - name: Build kernel
         id: build
