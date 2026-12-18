@@ -1057,6 +1057,101 @@ static inline void uclamp_rq_dec_id(struct rq *rq, struct task_struct *p,
 	}
 }
 
+/*
+ * Local max aggregation leaves a bucket at the highest value any of its
+ * tasks ever requested until the bucket empties.  When the task that set
+ * that value leaves (or its clamp is lowered) while other tasks remain
+ * in the bucket, the rq cap stays over-boosted for them.  Rescan the
+ * runnable CFS and RT tasks in the bucket and drop the bucket to the
+ * highest value still present.  Ported from n0kernel, with guards for
+ * tasks whose uclamp accounting is not active and for another bucket
+ * holding the same rq value.
+ *
+ * Called with rq->lock held, after uclamp_rq_dec_id() released @p;
+ * @p may still be linked on the rq lists and is skipped explicitly.
+ */
+static inline void uclamp_rq_bucket_update(struct rq *rq,
+					   struct task_struct *p,
+					   enum uclamp_id clamp_id)
+{
+	struct uclamp_rq *uc_rq = &rq->uclamp[clamp_id];
+	struct uclamp_se *uc_se = &p->uclamp[clamp_id];
+	struct uclamp_bucket *bucket;
+	unsigned int rq_clamp, bucket_value;
+	struct task_struct *t;
+
+	bucket = &uc_rq->bucket[uc_se->bucket_id];
+	rq_clamp = READ_ONCE(uc_rq->value);
+
+	/*
+	 * No update needed when the bucket emptied (dec_id already
+	 * recomputed the rq value), @p is the last runnable task, @p did
+	 * not set the bucket value, or the value is 0 (nothing to drop).
+	 */
+	if (!bucket->tasks || rq->nr_running == 1 ||
+	    bucket->value != uc_se->value || !uc_se->value)
+		return;
+
+	/* Never drop below the bucket base: values are bucket-quantised. */
+	bucket_value = uclamp_bucket_base_value(uc_se->value);
+
+	list_for_each_entry(t, &rq->cfs_tasks, se.group_node) {
+		struct uclamp_se *uc_se_t = &t->uclamp[clamp_id];
+
+		if (t == p || !uc_se_t->active ||
+		    uc_se_t->bucket_id != uc_se->bucket_id)
+			continue;
+		/* Another task still requests the bucket max: keep it. */
+		if (uc_se_t->value == uc_se->value)
+			return;
+		if (uc_se_t->value > bucket_value)
+			bucket_value = uc_se_t->value;
+	}
+
+	if (rq->rt.rt_nr_running > 0) {
+		struct rt_prio_array *array = &rq->rt.active;
+		struct sched_rt_entity *rt_se;
+		struct list_head *queue;
+		int idx;
+
+		for_each_set_bit(idx, array->bitmap, MAX_RT_PRIO) {
+			queue = array->queue + idx;
+			list_for_each_entry(rt_se, queue, run_list) {
+				struct uclamp_se *uc_se_t;
+
+#ifdef CONFIG_RT_GROUP_SCHED
+				if (rt_se->my_q)
+					continue;
+#endif
+				t = container_of(rt_se, struct task_struct, rt);
+				uc_se_t = &t->uclamp[clamp_id];
+
+				if (t == p || !uc_se_t->active ||
+				    uc_se_t->bucket_id != uc_se->bucket_id)
+					continue;
+				if (uc_se_t->value == uc_se->value)
+					return;
+				if (uc_se_t->value > bucket_value)
+					bucket_value = uc_se_t->value;
+			}
+		}
+	}
+
+	if (bucket_value == bucket->value)
+		return;
+
+	bucket->value = bucket_value;
+
+	/*
+	 * Only lower the rq value if this bucket was holding it, and
+	 * recompute from all buckets: another bucket may hold the same
+	 * value.  A higher rq value is idle retention; leave it alone.
+	 */
+	if (rq_clamp == uc_se->value)
+		WRITE_ONCE(uc_rq->value,
+			   uclamp_rq_max_value(rq, clamp_id, bucket_value));
+}
+
 static inline void uclamp_rq_inc(struct rq *rq, struct task_struct *p)
 {
 	enum uclamp_id clamp_id;
@@ -1097,8 +1192,13 @@ static inline void uclamp_rq_dec(struct rq *rq, struct task_struct *p)
 	if (unlikely(!p->sched_class->uclamp_enabled))
 		return;
 
-	for_each_clamp_id(clamp_id)
+	for_each_clamp_id(clamp_id) {
+		bool was_active = p->uclamp[clamp_id].active;
+
 		uclamp_rq_dec_id(rq, p, clamp_id);
+		if (was_active)
+			uclamp_rq_bucket_update(rq, p, clamp_id);
+	}
 }
 
 static inline void
@@ -1127,6 +1227,7 @@ uclamp_update_active(struct task_struct *p)
 	for_each_clamp_id(clamp_id) {
 		if (p->uclamp[clamp_id].active) {
 			uclamp_rq_dec_id(rq, p, clamp_id);
+			uclamp_rq_bucket_update(rq, p, clamp_id);
 			uclamp_rq_inc_id(rq, p, clamp_id);
 		}
 	}
