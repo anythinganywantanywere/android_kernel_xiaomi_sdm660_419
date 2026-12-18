@@ -591,6 +591,17 @@ config HAVE_SCHED_AVG_IRQ
 	depends on IRQ_TIME_ACCOUNTING || PARAVIRT_TIME_ACCOUNTING
 	depends on SMP
 
+config SCHED_THERMAL_PRESSURE
+	default y
+	bool "Enable periodic averaging of thermal pressure"
+	depends on SMP
+	help
+	  Track the capacity lost to thermal throttling as a PELT
+	  average (rq->avg_thermal) so that task placement, load
+	  balancing and frequency selection can account for the
+	  throttled capacity. With no throttling the signal is zero
+	  and behaviour is unchanged.
+
 config BSD_PROCESS_ACCT
 	bool "BSD Process Accounting"
 	depends on MULTIUSER

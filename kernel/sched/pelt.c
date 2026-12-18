@@ -402,6 +402,31 @@ int update_dl_rq_load_avg(u64 now, struct rq *rq, int running)
 	return 0;
 }
 
+#ifdef CONFIG_SCHED_THERMAL_PRESSURE
+/*
+ * thermal:
+ *
+ * Unlike rt/dl utilization tracking, which tracks time spent by a
+ * CPU running an rt/dl task through util_avg, the average thermal
+ * pressure is tracked through load_avg, because the signal is a
+ * time-weighted delta capacity rather than a binary running flag:
+ *   delta capacity = actual capacity - thermally capped capacity.
+ * The provider (cpu_cooling) reports the instantaneous delta via
+ * arch_scale_thermal_pressure(); this averages it with PELT.
+ */
+int update_thermal_load_avg(u64 now, struct rq *rq, u64 capacity)
+{
+	if (___update_load_sum(now, &rq->avg_thermal,
+			       capacity, capacity, capacity)) {
+		___update_load_avg(&rq->avg_thermal, 1, 1);
+		trace_pelt_thermal_tp(rq);
+		return 1;
+	}
+
+	return 0;
+}
+#endif
+
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 /*
  * irq:
