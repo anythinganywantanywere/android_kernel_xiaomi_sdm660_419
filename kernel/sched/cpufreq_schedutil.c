@@ -359,6 +359,94 @@ unsigned long sched_headroom_util(int cpu, unsigned long util,
 	return min(util, max);
 }
 
+/*
+ * effective_cpu_util - thermal- and uclamp-aware CPU utilization.
+ *
+ * Ported from n0kernel/upstream. The scale is the architectural
+ * capacity minus the PELT thermal average, so @min/@max and the
+ * returned util are all expressed against the capacity the CPU
+ * can actually deliver while throttled; with no throttling the
+ * scale is the architectural capacity and this reduces to the
+ * usual cfs+rt+dl aggregation with IRQ scaling.
+ *
+ * Sienna adaptations: uclamp min/max only apply when the boost
+ * source includes uclamp (sched_boost_src), matching
+ * schedutil_cpu_util(); the RT floor at full scale when uclamp
+ * is unused is kept from upstream.
+ *
+ * This does not replace schedutil_cpu_util(), which layers
+ * SchedTune margin, the b15 KTune headroom sysctls and the RT
+ * floor on top; schedutil_cpu_util() uses the @max ceiling from
+ * here so headroom cannot push util past uclamp_max or past the
+ * thermally available capacity.
+ */
+unsigned long effective_cpu_util(int cpu, unsigned long util_cfs,
+				 unsigned long *min, unsigned long *max)
+{
+	unsigned long util, irq, scale, thermal;
+	struct rq *rq = cpu_rq(cpu);
+
+	scale = arch_scale_cpu_capacity(NULL, cpu);
+	thermal = thermal_load_avg(rq);
+	if (thermal < scale)
+		scale -= thermal;
+	else
+		scale = 1;
+
+	irq = cpu_util_irq(rq);
+	if (unlikely(irq >= scale)) {
+		if (min)
+			*min = scale;
+		if (max)
+			*max = scale;
+		return scale;
+	}
+
+	if (min) {
+		*min = irq + cpu_bw_dl(rq);
+		if (sched_boost_uclamp())
+			*min = max(*min, uclamp_rq_get(rq, UCLAMP_MIN));
+
+		if (!uclamp_is_used() && rt_rq_is_runnable(&rq->rt))
+			*min = max(*min, scale);
+	}
+
+	util = util_cfs + cpu_util_rt(rq) + cpu_util_dl(rq);
+
+	if (max) {
+		*max = scale;
+		if (sched_boost_uclamp())
+			*max = min(*max, uclamp_rq_get(rq, UCLAMP_MAX));
+	}
+
+	if (util >= scale)
+		return scale;
+
+	util = scale_irq_capacity(util, irq, scale);
+	util += irq;
+
+	return min(scale, util);
+}
+
+/*
+ * sugov_effective_cpu_perf - clamp @actual to [@min, @max] with
+ * min winning on inversion, as in n0kernel. The DVFS headroom
+ * LUT n0kernel applies to @actual here is deliberately not
+ * ported: it replaces the 25% map_util_freq() margin (n0kernel
+ * removed that margin), while Sienna keeps the margin and b15
+ * added opt-in KTune headroom sysctls on top. Applying the LUT
+ * as well would double-boost every frequency request. See
+ * NOTES-thermal-b16.md.
+ */
+unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
+				       unsigned long min, unsigned long max)
+{
+	if (actual < max)
+		max = actual;
+
+	return max(min, max);
+}
+
 unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 				 unsigned long max, enum schedutil_type type,
 				 struct task_struct *p)
@@ -397,6 +485,27 @@ unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 		if (sched_boost_uclamp())
 			util = uclamp_rq_util_with(rq, util, p);
 		util = sched_headroom_util(cpu, util, max);
+		/*
+		 * Headroom (b15) is applied after the uclamp clamp and
+		 * was capped only by @max, so it could push util past
+		 * uclamp_max and past the thermally available
+		 * capacity. Cap it at the effective ceiling, with
+		 * uclamp_min winning on inversion. The RT floor below
+		 * is deliberately after this: Sienna lets a runnable
+		 * RT task exceed a background cap. With no headroom
+		 * enabled, no cap and no throttling, the ceiling is
+		 * @max and this is a no-op.
+		 */
+		{
+			unsigned long eff_max, ceiling;
+
+			effective_cpu_util(cpu, util_cfs, NULL, &eff_max);
+			ceiling = eff_max;
+			if (sched_boost_uclamp())
+				ceiling = max(ceiling,
+					      uclamp_rq_get(rq, UCLAMP_MIN));
+			util = min(util, ceiling);
+		}
 		/* Floor so RT does not sit on min OPP. Do not pin a
 		 * shared 4-CPU policy at fmax.
 		 */
@@ -482,9 +591,8 @@ static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
 #ifdef CONFIG_CPU_IDLE_GOV_TEO
 inline unsigned long sched_cpu_util(int cpu)
 {
-	unsigned long max = arch_scale_cpu_capacity(NULL, cpu);
-
-	return schedutil_cpu_util(cpu, cpu_util_cfs(cpu_rq(cpu)), max, ENERGY_UTIL, NULL);
+	return effective_cpu_util(cpu, cpu_util_cfs(cpu_rq(cpu)),
+				  NULL, NULL);
 }
 #endif
 
@@ -578,11 +686,18 @@ static void sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 	if (sched_boost_uclamp() && uclamp_is_used()) {
 		unsigned long uc_max;
 
-		uc_max = READ_ONCE(cpu_rq(sg_cpu->cpu)->uclamp[UCLAMP_MAX].value);
+		uc_max = uclamp_rq_get(cpu_rq(sg_cpu->cpu), UCLAMP_MAX);
 		if (*util > uc_max)
 			*util = uc_max;
 	}
 #endif
+	/* IOWait boost must not assume thermally removed capacity. */
+	{
+		unsigned long thermal = thermal_load_avg(cpu_rq(sg_cpu->cpu));
+
+		if (thermal < *max && *util > *max - thermal)
+			*util = *max - thermal;
+	}
 }
 
 static void sugov_update_single(struct update_util_data *hook, u64 time,
@@ -1186,7 +1301,15 @@ void cpufreq_get_effective_util(int cpu, unsigned long boost,
 
 	*out_util = util;
 	*out_bw_min = cpu_bw_dl(rq);
-	*out_bw_max = max;
+	/*
+	 * bw_max is the thermally available capacity, not the
+	 * architectural capacity, so Reflex's envelope does not
+	 * assume capacity throttling has removed. util is already
+	 * capped the same way in schedutil_cpu_util(). uclamp_max
+	 * is still not reflected here, as before.
+	 */
+	*out_bw_max = max > thermal_load_avg(rq) ?
+			max - thermal_load_avg(rq) : 1;
 }
 EXPORT_SYMBOL_GPL(cpufreq_get_effective_util);
 
