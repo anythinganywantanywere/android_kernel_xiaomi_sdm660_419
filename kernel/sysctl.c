@@ -136,6 +136,9 @@ static unsigned long zero_ul;
 static unsigned long one_ul = 1;
 static unsigned long long_max = LONG_MAX;
 static int one_hundred = 100;
+static int minus_fifty = -50;
+static int two_hundred_fifty_six = 256;
+static int thirty = 30;
 static int two_hundred = 200;
 static int one_thousand = 1000;
 #ifdef CONFIG_PRINTK
@@ -314,6 +317,7 @@ static int bpf_unpriv_handler(struct ctl_table *table, int write,
 #endif
 
 static struct ctl_table kern_table[];
+extern int sysctl_vm_kcompressd;
 static struct ctl_table vm_table[];
 static struct ctl_table fs_table[];
 static struct ctl_table debug_table[];
@@ -419,6 +423,60 @@ static struct ctl_table kern_table[] = {
 		.maxlen		= sizeof(unsigned int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "sched_skip_headroom",
+		.data		= &sysctl_sched_skip_headroom,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
+	},
+	{
+		.procname	= "sched_pelt_multiplier",
+		.data		= &sysctl_sched_pelt_multiplier,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
+	},
+	{
+		.procname	= "sched_hr_scaling",
+		.data		= &sysctl_sched_hr_scaling,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
+	},
+	{
+		.procname	= "sched_boost_hr_lp",
+		.data		= &sysctl_sched_boost_hr_lp,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &minus_fifty,
+		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "sched_boost_hr_big",
+		.data		= &sysctl_sched_boost_hr_big,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &minus_fifty,
+		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "sched_boost_hr_prime",
+		.data		= &sysctl_sched_boost_hr_prime,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &minus_fifty,
+		.extra2		= &thirty,
 	},
 #if defined(CONFIG_PREEMPT_TRACER) && defined(CONFIG_PREEMPTIRQ_EVENTS)
 	{
@@ -1816,6 +1874,15 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= &zero,
 		.extra2		= &two_hundred,
+	},
+	{
+		.procname	= "kcompressd",
+		.data		= &sysctl_vm_kcompressd,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &two_hundred_fifty_six,
 	},
 #ifdef CONFIG_HUGETLB_PAGE
 	{

@@ -298,6 +298,67 @@ schedtune_cpu_margin_with(unsigned long util, int cpu, struct task_struct *p);
  * based on the task model parameters and gives the minimal utilization
  * required to meet deadlines.
  */
+/*
+ * KTune / FakeDreamers-compatible DVFS headroom controls, exposed as
+ * /proc/sys/kernel/sched_* sysctls. Defaults keep the previous
+ * behaviour exactly: headroom is skipped until userspace enables it
+ * by writing 0 to sched_skip_headroom.
+ */
+int sysctl_sched_skip_headroom = 1;
+int sysctl_sched_pelt_multiplier;
+int sysctl_sched_hr_scaling;
+int sysctl_sched_boost_hr_lp;
+int sysctl_sched_boost_hr_big;
+int sysctl_sched_boost_hr_prime;
+
+static int sched_headroom_cluster_pct(int cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(NULL, cpu);
+	unsigned long lo = ULONG_MAX, hi = 0;
+	int i, levels = 0;
+	unsigned long seen[4];
+
+	for_each_possible_cpu(i) {
+		unsigned long c = arch_scale_cpu_capacity(NULL, i);
+		int j;
+		bool dup = false;
+
+		for (j = 0; j < levels; j++)
+			if (seen[j] == c)
+				dup = true;
+		if (!dup && levels < 4)
+			seen[levels++] = c;
+		lo = min(lo, c);
+		hi = max(hi, c);
+	}
+	if (cap == lo)
+		return READ_ONCE(sysctl_sched_boost_hr_lp);
+	if (levels >= 3 && cap == hi)
+		return READ_ONCE(sysctl_sched_boost_hr_prime);
+	return READ_ONCE(sysctl_sched_boost_hr_big);
+}
+
+unsigned long sched_headroom_util(int cpu, unsigned long util,
+				  unsigned long max)
+{
+	int pct;
+
+	if (READ_ONCE(sysctl_sched_pelt_multiplier))
+		util = util + (util >> 2);
+	if (READ_ONCE(sysctl_sched_skip_headroom) || !max)
+		return min(util, max);
+
+	pct = sched_headroom_cluster_pct(cpu);
+	if (READ_ONCE(sysctl_sched_hr_scaling))
+		/* Scale the boost with load: little at idle, full near max. */
+		pct = pct * (int)min(util, max) / (int)max;
+	if (pct > 0)
+		util += util * pct / 100;
+	else if (pct < 0)
+		util -= util * (-pct) / 100;
+	return min(util, max);
+}
+
 unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 				 unsigned long max, enum schedutil_type type,
 				 struct task_struct *p)
@@ -335,6 +396,7 @@ unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #endif
 		if (sched_boost_uclamp())
 			util = uclamp_rq_util_with(rq, util, p);
+		util = sched_headroom_util(cpu, util, max);
 		/* Floor so RT does not sit on min OPP. Do not pin a
 		 * shared 4-CPU policy at fmax.
 		 */

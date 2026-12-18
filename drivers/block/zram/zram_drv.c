@@ -34,6 +34,7 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/moduleparam.h>
+#include <linux/workqueue.h>
 
 #include "zram_drv.h"
 
@@ -42,6 +43,7 @@ static DEFINE_IDR(zram_index_idr);
 static DEFINE_MUTEX(zram_index_mutex);
 
 extern u64 zram_size;
+int sysctl_vm_kcompressd;
 static int zram_major;
 static char *default_compressor = CONFIG_ZRAM_DEF_COMP;
 
@@ -1957,6 +1959,75 @@ release_init_lock:
 #endif
 
 /*
+ * vm.kcompressd (KTune): interval in minutes for a background pass
+ * that marks zram pages idle and recompresses them with the
+ * secondary algorithm. 0 disables it (default). A periodic timer
+ * checks the value so sysctl writes take effect without a custom
+ * handler.
+ */
+static void kcompressd_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(kcompressd_work, kcompressd_work_fn);
+static int kcompressd_last;
+
+static void kcompressd_recompress_one(struct zram *zram)
+{
+	unsigned long nr_pages, index;
+	struct page *page;
+
+	down_read(&zram->init_lock);
+	if (!init_done(zram)) {
+		up_read(&zram->init_lock);
+		return;
+	}
+	nr_pages = zram->disksize >> PAGE_SHIFT;
+	mark_idle(zram, 0);
+	page = alloc_page(GFP_KERNEL);
+	if (!page) {
+		up_read(&zram->init_lock);
+		return;
+	}
+	for (index = 0; index < nr_pages; index++) {
+		zram_slot_lock(zram, index);
+		if (zram_allocated(zram, index) &&
+		    zram_test_flag(zram, index, ZRAM_IDLE) &&
+		    !zram_test_flag(zram, index, ZRAM_WB) &&
+		    !zram_test_flag(zram, index, ZRAM_UNDER_WB) &&
+		    !zram_test_flag(zram, index, ZRAM_SAME) &&
+		    !zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
+			zram_recompress(zram, index, page, 0,
+					ZRAM_SECONDARY_COMP, ZRAM_MAX_COMPS);
+		zram_slot_unlock(zram, index);
+		cond_resched();
+	}
+	__free_page(page);
+	up_read(&zram->init_lock);
+}
+
+static int kcompressd_cb(int id, void *ptr, void *data)
+{
+	kcompressd_recompress_one(ptr);
+	return 0;
+}
+
+static void kcompressd_work_fn(struct work_struct *work)
+{
+	int mins = READ_ONCE(sysctl_vm_kcompressd);
+
+	if (mins > 0) {
+		mutex_lock(&zram_index_mutex);
+		idr_for_each(&zram_index_idr, kcompressd_cb, NULL);
+		mutex_unlock(&zram_index_mutex);
+		schedule_delayed_work(&kcompressd_work,
+				      msecs_to_jiffies(mins * 60 * 1000));
+	} else {
+		/* Poll for the sysctl being enabled. */
+		schedule_delayed_work(&kcompressd_work, 30 * HZ);
+	}
+	kcompressd_last = mins;
+}
+
+
+/*
  * zram_bio_discard - handler on discard request
  * @index: physical block index in PAGE_SIZE units
  * @offset: byte offset within physical block
@@ -2212,10 +2283,15 @@ static ssize_t disksize_store(struct device *dev,
 	int err;
 	u32 prio;
 
-	if (zram_size != 0)
+	/*
+	 * Honour the size userspace wrote (KTune resize relies on it);
+	 * fall back to the zram.resize cmdline value, then 2 GiB, only
+	 * when the write carries no usable size.
+	 */
+	disksize = memparse(buf, NULL);
+	if (!disksize && zram_size != 0)
 		disksize = zram_size;
-
-	else
+	if (!disksize)
 		disksize = (u64)SZ_1G * 2;
 
 	down_write(&zram->init_lock);
@@ -2651,6 +2727,9 @@ static int __init zram_init(void)
 		num_devices--;
 	}
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	schedule_delayed_work(&kcompressd_work, 30 * HZ);
+#endif
 	return 0;
 
 out_error:
