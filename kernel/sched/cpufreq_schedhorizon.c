@@ -343,6 +343,7 @@ unsigned long schedhorizon_cpu_util(int cpu, unsigned long util_cfs,
 #else
 		util = uclamp_rq_util_with(rq, util, p);
 #endif
+		util = sched_headroom_util(cpu, util, max);
 	
 	dl_util = cpu_util_dl(rq);
 
