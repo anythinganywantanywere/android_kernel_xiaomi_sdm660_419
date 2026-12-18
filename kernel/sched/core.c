@@ -8126,6 +8126,10 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	return &tg->css;
 }
 
+#ifdef CONFIG_UCLAMP_ASSIST
+static void uclamp_set(struct cgroup_subsys_state *css);
+#endif
+
 /* Expose task group only after completing cgroup initialization */
 static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
@@ -8142,6 +8146,9 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 	cpu_util_update_eff(css);
 	rcu_read_unlock();
 	mutex_unlock(&uclamp_mutex);
+#ifdef CONFIG_UCLAMP_ASSIST
+	uclamp_set(css);
+#endif
 #endif
 
 	return 0;
@@ -8313,6 +8320,40 @@ capacity_from_percent(char *buf)
 	return req;
 }
 
+#ifdef CONFIG_UCLAMP_ASSIST
+static void cpu_uclamp_write_wrapper(struct cgroup_subsys_state *css,
+				     const char *buf, enum uclamp_id clamp_id)
+{
+	struct uclamp_request req;
+	struct task_group *tg;
+	char tmp[8];
+
+	/* capacity_from_percent() modifies its buffer, so work on a copy */
+	if (strscpy(tmp, buf, sizeof(tmp)) < 0)
+		return;
+
+	req = capacity_from_percent(tmp);
+	if (req.ret)
+		return;
+
+	static_branch_enable(&sched_uclamp_used);
+
+	mutex_lock(&uclamp_mutex);
+	rcu_read_lock();
+
+	tg = css_tg(css);
+	if (tg->uclamp_req[clamp_id].value != req.util)
+		uclamp_se_set(&tg->uclamp_req[clamp_id], req.util, false);
+
+	tg->uclamp_pct[clamp_id] = req.percent;
+
+	cpu_util_update_eff(css);
+
+	rcu_read_unlock();
+	mutex_unlock(&uclamp_mutex);
+}
+#endif
+
 static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
 				size_t nbytes, loff_t off,
 				enum uclamp_id clamp_id)
@@ -8417,6 +8458,49 @@ static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
 
 	return (u64) tg->latency_sensitive;
 }
+
+#ifdef CONFIG_UCLAMP_ASSIST
+struct uclamp_param {
+	const char *name;
+	const char *uclamp_min;
+	const char *uclamp_max;
+	u64 uclamp_latency_sensitive;
+};
+
+static void uclamp_set(struct cgroup_subsys_state *css)
+{
+	int i;
+
+	static const struct uclamp_param tgts[] = {
+		{ "top-app", "0", "max", 1 },
+		{ "foreground", "0", "80", 0 },
+		{ "dex2oat", "0", "30", 0 },
+		{ "background", "0", "30", 0 },
+		{ "system-background", "0", "50", 0 },
+	};
+
+	if (!css->cgroup->kn)
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(tgts); i++) {
+		const struct uclamp_param *tgt = &tgts[i];
+
+		if (!strcmp(css->cgroup->kn->name, tgt->name)) {
+			cpu_uclamp_write_wrapper(css, tgt->uclamp_min,
+						UCLAMP_MIN);
+			cpu_uclamp_write_wrapper(css, tgt->uclamp_max,
+						UCLAMP_MAX);
+			cpu_uclamp_ls_write_u64(css, NULL,
+						tgt->uclamp_latency_sensitive);
+
+			pr_info("uclamp_assist: setting values for %s: uclamp_min=%s uclamp_max=%s uclamp_latency_sensitive=%llu\n",
+				tgt->name, tgt->uclamp_min, tgt->uclamp_max,
+				tgt->uclamp_latency_sensitive);
+			return;
+		}
+	}
+}
+#endif /* CONFIG_UCLAMP_ASSIST */
 #endif /* CONFIG_UCLAMP_TASK_GROUP */
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
