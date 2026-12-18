@@ -46,6 +46,7 @@
 #include <linux/string.h>
 #include <linux/list.h>
 #include <linux/iversion.h>
+#include <linux/notifier.h>
 #include "multiuser.h"
 
 /* the file system name */
@@ -152,6 +153,9 @@ extern struct inode *sdcardfs_iget(struct super_block *sb,
 extern int sdcardfs_interpose(struct dentry *dentry, struct super_block *sb,
 			    struct path *lower_path, userid_t id);
 
+extern int sdcardfs_on_fscrypt_key_removed(struct notifier_block *nb,
+					   unsigned long action, void *data);
+
 /* file private data */
 struct sdcardfs_file_info {
 	struct file *lower_file;
@@ -230,6 +234,7 @@ struct sdcardfs_sb_info {
 	struct path obbpath;
 	void *pkgl_id;
 	struct list_head list;
+	struct notifier_block fscrypt_nb;
 };
 
 /*
