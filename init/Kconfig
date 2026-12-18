@@ -1399,6 +1399,16 @@ config RT_SOFTINT_OPTIMIZATION
 	 which may soon block preemptions, such as a CPU running a ksoftirq
 	 thread which handles slow softints.
 
+config UCLAMP_ASSIST
+	bool "UClamp configuration helper"
+	depends on ANDROID && UCLAMP_TASK && UCLAMP_TASK_GROUP
+	help
+	  This option enables in-kernel uclamp setting overrides for the
+	  well-known Android cpu cgroups, so background work stays capped
+	  even when userspace does not write the uclamp files.
+
+	  If unsure, say N.
+
 config CPUSETS_ASSIST
 	bool "Cpuset configuration helper"
 	depends on CPUSETS
