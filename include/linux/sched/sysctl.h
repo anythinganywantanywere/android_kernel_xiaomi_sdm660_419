@@ -30,6 +30,14 @@ extern unsigned int sysctl_sched_min_granularity;
 extern unsigned int sysctl_sched_sync_hint_enable;
 extern unsigned int sysctl_sched_wakeup_granularity;
 extern unsigned int sysctl_sched_child_runs_first;
+extern int sysctl_sched_skip_headroom;
+extern int sysctl_sched_pelt_multiplier;
+extern int sysctl_sched_hr_scaling;
+extern int sysctl_sched_boost_hr_lp;
+extern int sysctl_sched_boost_hr_big;
+extern int sysctl_sched_boost_hr_prime;
+unsigned long sched_headroom_util(int cpu, unsigned long util,
+				  unsigned long max);
 #ifdef CONFIG_SCHED_WALT
 extern unsigned int sysctl_sched_force_lb_enable;
 extern unsigned int sysctl_sched_capacity_margin_up[MAX_MARGIN_LEVELS];
