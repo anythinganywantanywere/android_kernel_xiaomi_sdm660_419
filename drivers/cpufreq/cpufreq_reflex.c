@@ -449,7 +449,8 @@ static unsigned long rfx_util(struct rfx_cpu *rfx_c, unsigned long boost)
 	unsigned long util;
 
 	rfx_get_util(rfx_c, boost);
-	util = max(rfx_c->util, boost);
+	/* bw_max is the rq uclamp_max cap: boost must not exceed it. */
+	util = max(rfx_c->util, min(boost, rfx_c->bw_max));
 
 	if (rfx_active(rfx_c))
 		util = max(util, min(map_util_perf(rfx_c->H), rfx_c->bw_max));

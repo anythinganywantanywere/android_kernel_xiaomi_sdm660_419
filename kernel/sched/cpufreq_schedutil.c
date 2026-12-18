@@ -1292,24 +1292,36 @@ void cpufreq_get_effective_util(int cpu, unsigned long boost,
 {
 	struct rq *rq = cpu_rq(cpu);
 	unsigned long max = arch_scale_cpu_capacity(NULL, cpu);
+	unsigned long bw_max;
 	unsigned long util;
 
-	util = schedutil_cpu_util(cpu, cpu_util_cfs(rq), max,
-				  FREQUENCY_UTIL, NULL);
-	if (boost > util)
-		util = boost;
-
-	*out_util = util;
-	*out_bw_min = cpu_bw_dl(rq);
 	/*
 	 * bw_max is the thermally available capacity, not the
 	 * architectural capacity, so Reflex's envelope does not
-	 * assume capacity throttling has removed. util is already
-	 * capped the same way in schedutil_cpu_util(). uclamp_max
-	 * is still not reflected here, as before.
+	 * assume capacity throttling has removed. It is also
+	 * capped by the rq uclamp_max, since Reflex caps its
+	 * measured-demand envelope and speed floor by bw_max and
+	 * reporting max here let both bypass the assist caps.
+	 * Deadline bandwidth (bw_min) is still granted on top
+	 * via schedutil_cpu_util().
 	 */
-	*out_bw_max = max > thermal_load_avg(rq) ?
+	bw_max = max > thermal_load_avg(rq) ?
 			max - thermal_load_avg(rq) : 1;
+#ifdef CONFIG_UCLAMP_TASK
+	if (sched_boost_uclamp() && uclamp_is_used())
+		bw_max = min(bw_max,
+			     (unsigned long)READ_ONCE(rq->uclamp[UCLAMP_MAX].value));
+#endif
+
+	util = schedutil_cpu_util(cpu, cpu_util_cfs(rq), max,
+				  FREQUENCY_UTIL, NULL);
+	/* I/O wait boost must not raise util past the cap either. */
+	if (boost > util)
+		util = max(util, min(boost, bw_max));
+
+	*out_util = util;
+	*out_bw_min = cpu_bw_dl(rq);
+	*out_bw_max = bw_max;
 }
 EXPORT_SYMBOL_GPL(cpufreq_get_effective_util);
 
