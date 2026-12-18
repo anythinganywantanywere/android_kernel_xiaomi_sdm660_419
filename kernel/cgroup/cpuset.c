@@ -1791,12 +1791,14 @@ static ssize_t cpuset_write_resmask_wrapper(struct kernfs_open_file *of,
 {
 #ifdef CONFIG_CPUSETS_ASSIST
 	static const struct cs_target cs_targets[] = {
+		{ "audio-app",         "1-2" },
 		{ "background",        "0-3" },
 		{ "system-background", "0-3" },
 		{ "restricted",        "0-3" },
 		{ "foreground",        "0-7" },
 		{ "top-app",           "0-7" },
 		{ "camera-daemon",     "0-7" },
+		{ "display",           "4-7" },
 	};
 	struct cpuset *cs = css_cs(of_css(of));
 	const char *name;
