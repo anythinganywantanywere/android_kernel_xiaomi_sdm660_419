@@ -1356,6 +1356,9 @@ static void zram_free_page(struct zram *zram, size_t index)
 	if (zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
 		zram_clear_flag(zram, index, ZRAM_INCOMPRESSIBLE);
 
+	if (zram_test_flag(zram, index, ZRAM_HUGE))
+		zram_clear_flag(zram, index, ZRAM_HUGE);
+
 	zram_set_priority(zram, index, 0);
 
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
@@ -1634,6 +1637,8 @@ out:
 	}  else {
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
+		if (comp_len == PAGE_SIZE)
+			zram_set_flag(zram, index, ZRAM_HUGE);
 	}
 	zram_slot_unlock(zram, index);
 
