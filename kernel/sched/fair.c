@@ -136,6 +136,21 @@ unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000UL;
 const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
 DEFINE_PER_CPU_READ_MOSTLY(int, sched_load_boost);
 
+#ifdef CONFIG_SCHED_THERMAL_PRESSURE
+int sched_thermal_decay_shift;
+static int __init setup_sched_thermal_decay_shift(char *str)
+{
+	int _shift = 0;
+
+	if (kstrtoint(str, 0, &_shift))
+		pr_warn("Unable to set scheduler thermal pressure decay shift parameter\n");
+
+	sched_thermal_decay_shift = clamp(_shift, 0, 10);
+	return 1;
+}
+__setup("sched_thermal_decay_shift=", setup_sched_thermal_decay_shift);
+#endif
+
 #ifdef CONFIG_SMP
 /*
  * For asym packing, by default the lower max-capacity CPU has higher priority.
@@ -186,6 +201,13 @@ static inline bool cass_fits_cap(unsigned long util, unsigned long cap)
 
 /* Thermal-clipped orig capacity. Wakeup, misfit, and migrate
  * must use this; capacity_orig_of() is the uncapped value.
+ *
+ * The instant clip (max_freq_scale / rq capacity) reacts as soon
+ * as cpu_cooling changes state; the PELT thermal average decays
+ * slowly after throttling ends. Taking the lower of the two gives
+ * an instant reaction to new throttling and a smooth recovery,
+ * without subtracting the same throttling twice. With no
+ * throttling both terms equal orig and this is unchanged.
  */
 static inline unsigned long cass_cpu_fit_cap(int cpu)
 {
@@ -193,9 +215,12 @@ static inline unsigned long cass_cpu_fit_cap(int cpu)
 	unsigned long scale = arch_scale_max_freq_capacity(NULL, cpu);
 	unsigned long capped = orig * scale / SCHED_CAPACITY_SCALE;
 	unsigned long rq_cap = capacity_orig_of(cpu);
+	unsigned long thermal = thermal_load_avg(cpu_rq(cpu));
 
 	if (rq_cap && rq_cap < capped)
 		capped = rq_cap;
+	if (thermal < orig && orig - thermal < capped)
+		capped = orig - thermal;
 	if (!capped)
 		capped = 1;
 	if (capped > orig)
@@ -4268,6 +4293,90 @@ bias_to_this_cpu(struct task_struct *p, int cpu, int start_cpu)
 	return base_test && start_cap_test;
 }
 
+/*
+ * util_fits_cpu - does @util fit @cpu, honouring uclamp hints?
+ *
+ * Ported from n0kernel/upstream, adapted to Sienna:
+ *  - capacity for the real util is cass_cpu_fit_cap() (instant
+ *    thermal clip and PELT thermal average, whichever is lower),
+ *    or arch capacity minus the thermal average without CASS;
+ *  - capacity_orig is the *architectural* capacity. Sienna's
+ *    capacity_orig_of() is already thermal-clipped by
+ *    update_cpu_capacity(), so using it here would make a capped
+ *    task (uclamp_max <= arch capacity) stop fitting its CPU as
+ *    soon as that CPU throttles, defeating the cap;
+ *  - capacity_orig_thermal subtracts the thermal average. This
+ *    completes n0kernel's FIXME there (it left the term equal to
+ *    capacity_orig, so uclamp_min never saw throttling);
+ *  - the margin is sched_capacity_margin_up[cpu], the same margin
+ *    __cpu_overutilized() used before, so with no throttling and
+ *    no uclamp cap this returns exactly what it returned before.
+ *
+ * Returns >0 if the task fits, 0 if the util does not fit, and
+ * <0 if only the uclamp_min hint does not fit the thermally
+ * available capacity.
+ */
+static inline int util_fits_cpu(unsigned long util,
+				unsigned long uclamp_min,
+				unsigned long uclamp_max,
+				int cpu)
+{
+	unsigned long capacity_orig, capacity_orig_thermal, capacity;
+	bool fits, uclamp_max_fits;
+
+#ifdef CONFIG_SCHED_CASS
+	capacity = cass_cpu_fit_cap(cpu);
+#else
+	capacity_orig = arch_scale_cpu_capacity(NULL, cpu);
+	capacity = capacity_orig - min(thermal_load_avg(cpu_rq(cpu)),
+				       capacity_orig - 1);
+#endif
+	fits = fits_capacity(util, capacity,
+			     sched_capacity_margin_up[cpu]);
+
+	if (!uclamp_is_used())
+		return fits;
+
+	/*
+	 * uclamp_max is compared against architectural capacity: a
+	 * task capped to a little CPU's capacity must keep fitting
+	 * that CPU even when it throttles (it just gets less), or
+	 * background work would spill to the big cluster exactly
+	 * when the device is hot. The one exception is a cap at
+	 * full scale on a full-scale CPU, which must not block the
+	 * overutilized state when the system is saturated.
+	 */
+	capacity_orig = arch_scale_cpu_capacity(NULL, cpu);
+	capacity_orig_thermal = capacity_orig -
+		min(thermal_load_avg(cpu_rq(cpu)), capacity_orig - 1);
+
+	uclamp_max_fits = (capacity_orig == SCHED_CAPACITY_SCALE) &&
+			  (uclamp_max == SCHED_CAPACITY_SCALE);
+	uclamp_max_fits = !uclamp_max_fits &&
+			  (uclamp_max <= capacity_orig);
+	fits = fits || uclamp_max_fits;
+
+	/*
+	 * uclamp_min is a minimum performance request, so throttling
+	 * does count against it: if the boosted util cannot be
+	 * delivered by this CPU's thermally available capacity, the
+	 * task does not fit here. Min wins over max on inversion.
+	 */
+	uclamp_min = min(uclamp_min, uclamp_max);
+	if (fits && util < uclamp_min &&
+	    uclamp_min > capacity_orig_thermal)
+		return -1;
+
+	return fits;
+}
+
+static inline bool task_fits_cpu(struct task_struct *p, int cpu)
+{
+	return util_fits_cpu(task_util_est(p),
+			     uclamp_eff_value(p, UCLAMP_MIN),
+			     uclamp_eff_value(p, UCLAMP_MAX), cpu) > 0;
+}
+
 static inline bool task_fits_capacity(struct task_struct *p,
 					long capacity,
 					int cpu)
@@ -5853,13 +5962,22 @@ static unsigned long capacity_of(int cpu);
 
 bool __cpu_overutilized(int cpu, int delta)
 {
-#ifdef CONFIG_SCHED_CASS
-	return !fits_capacity((cpu_util(cpu) + delta), cass_cpu_fit_cap(cpu),
-			      sched_capacity_margin_up[cpu]);
-#else
-	return !fits_capacity((cpu_util(cpu) + delta), capacity_orig_of(cpu),
-			      sched_capacity_margin_up[cpu]);
-#endif
+	/*
+	 * A runqueue whose runnable tasks are all capped by
+	 * uclamp_max to fit this CPU is not overutilized, however
+	 * large the raw util is: the cap is the performance the
+	 * tasks asked for, and flagging overutilized would spill
+	 * capped background work onto the big cluster (and, when
+	 * throttling, defeat the cap exactly when it matters).
+	 * util_fits_cpu() keeps the previous margin and, via
+	 * cass_cpu_fit_cap(), the previous thermal clip, so with
+	 * no cap and no throttling this is unchanged. A positive
+	 * @delta (RT wakeup check) is added before the test, as
+	 * before.
+	 */
+	return !util_fits_cpu(cpu_util(cpu) + delta, 0,
+			      uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX),
+			      cpu);
 }
 
 bool cpu_overutilized(int cpu)
@@ -7155,11 +7273,23 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 
 	for_each_cpu_wrap(cpu, cpus, target) {
 		unsigned long cpu_cap = capacity_of(cpu);
+		int fits;
 
 		if (!available_idle_cpu(cpu))
 			continue;
-		if (task_fits_capacity(p, cpu_cap, cpu))
+		fits = util_fits_cpu(task_util_est(p),
+				     uclamp_eff_value(p, UCLAMP_MIN),
+				     uclamp_eff_value(p, UCLAMP_MAX),
+				     cpu);
+		if (fits > 0)
 			return cpu;
+		/* Only the uclamp_min hint misses: rank by thermal cap. */
+		if (fits < 0) {
+			unsigned long orig = arch_scale_cpu_capacity(NULL, cpu);
+
+			cpu_cap = orig - min(thermal_load_avg(cpu_rq(cpu)),
+					     orig - 1);
+		}
 
 		if (cpu_cap > best_cap) {
 			best_cap = cpu_cap;
@@ -9828,6 +9958,9 @@ static inline bool others_have_blocked(struct rq *rq)
 	if (READ_ONCE(rq->avg_dl.util_avg))
 		return true;
 
+	if (thermal_load_avg(rq))
+		return true;
+
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	if (READ_ONCE(rq->avg_irq.util_avg))
 		return true;
@@ -9863,6 +9996,8 @@ static bool __update_blocked_others(struct rq *rq, bool *done)
 
 	decayed = update_rt_rq_load_avg(now, rq, curr_class == &rt_sched_class) |
 		  update_dl_rq_load_avg(now, rq, curr_class == &dl_sched_class) |
+		  update_thermal_load_avg(rq_clock_thermal(rq), rq,
+					  arch_scale_thermal_pressure(cpu_of(rq))) |
 		  update_irq_load_avg(rq, 0);
 
 	if (others_have_blocked(rq))
@@ -10126,6 +10261,22 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 	capacity >>= SCHED_CAPACITY_SHIFT;
 
 	capacity = min(capacity, thermal_cap(cpu));
+	/*
+	 * Account for the PELT thermal average as well as the
+	 * instant clip above, taking whichever is lower rather
+	 * than subtracting both (they describe the same
+	 * throttling). scale_rt_capacity() therefore does not add
+	 * thermal_load_avg() to its used term, unlike n0kernel
+	 * where capacity_orig is unclipped. Zero pressure leaves
+	 * capacity unchanged.
+	 */
+	{
+		unsigned long orig = arch_scale_cpu_capacity(sd, cpu);
+		unsigned long thermal = thermal_load_avg(cpu_rq(cpu));
+
+		if (thermal < orig)
+			capacity = min(capacity, orig - thermal);
+	}
 	if (cpu_rq(cpu)->cpu_capacity_orig != capacity) {
 		cpu_rq(cpu)->cpu_capacity_orig = capacity;
 		update = true;
