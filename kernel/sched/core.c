@@ -8461,12 +8461,24 @@ static void cpu_uclamp_write_wrapper(struct cgroup_subsys_state *css,
 /*
  * UCLAMP_ASSIST values are applied when the cgroup comes online, but
  * Android init writes its own cpu.uclamp.* values afterwards and used
- * to win. While uclamp_assist_lock is on (the default), userspace
- * writes that would change an assist-managed group are accepted and
- * ignored, so init does not log errors and the assist values stay.
- * An explicit override (KTune --allow-uclamp-override) writes 0 to
- * /proc/sys/kernel/uclamp_assist_lock, applies its value, then
- * restores 1; the override then stays until reboot.
+ * to win. /proc/sys/kernel/uclamp_assist_lock picks who owns the
+ * assist-managed groups:
+ *
+ *   1 (default) assist locked: userspace writes are accepted and
+ *     ignored, so init does not log errors and the assist values
+ *     stay. The ignored values are remembered, they are the ROM
+ *     tuning.
+ *   0 manual/ROM: switching 1 -> 0 replays the remembered ROM
+ *     values, so the groups go back to exactly what init wrote.
+ *     Writes are accepted as-is. Switching 0 -> 1 re-applies the
+ *     assist values and locks again.
+ *   2 override window: writes are accepted as-is, with no replay on
+ *     entry and no assist re-apply on the way back to 1, so an
+ *     explicit override (KTune --allow-uclamp-override) can write 2,
+ *     apply its value, then restore the previous state and have the
+ *     override stick.
+ *
+ * Writing the current state again is a no-op.
  */
 int sysctl_uclamp_assist_lock = 1;
 
@@ -8487,21 +8499,236 @@ static const struct uclamp_param uclamp_assist_tgts[] = {
 	{ "system-background", "0", "50", 0, 50, 0 },
 };
 
+/*
+ * Last values userspace tried to write while locked, per assist
+ * group. percent[] is scaled like uclamp_request.percent
+ * (10^UCLAMP_PERCENT_SHIFT). css is held with a reference so the
+ * values can be replayed long after init wrote them.
+ */
+struct uclamp_assist_saved {
+	struct cgroup_subsys_state *css;
+	s64 percent[UCLAMP_CNT];
+	bool percent_valid[UCLAMP_CNT];
+	u64 latency_sensitive;
+	bool latency_valid;
+};
+
+static struct uclamp_assist_saved
+	uclamp_assist_saved[ARRAY_SIZE(uclamp_assist_tgts)];
+static DEFINE_MUTEX(uclamp_assist_mutex);
+/* serialises sysctl state transitions, including replay/apply */
+static DEFINE_MUTEX(uclamp_assist_transition_mutex);
+
+static int uclamp_assist_index(struct cgroup_subsys_state *css)
+{
+	int i;
+
+	if (!css->cgroup->kn)
+		return -1;
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		if (!strcmp(css->cgroup->kn->name,
+			    uclamp_assist_tgts[i].name))
+			return i;
+	}
+	return -1;
+}
+
+/* caller holds uclamp_assist_mutex; returns css to put, or NULL */
+static struct cgroup_subsys_state *
+uclamp_assist_capture_locked(int idx, struct cgroup_subsys_state *css)
+{
+	struct cgroup_subsys_state *old = uclamp_assist_saved[idx].css;
+
+	if (old == css)
+		return NULL;
+	css_get(css);
+	uclamp_assist_saved[idx].css = css;
+	return old;
+}
+
+static void uclamp_assist_capture(struct cgroup_subsys_state *css)
+{
+	struct cgroup_subsys_state *old = NULL;
+	int idx = uclamp_assist_index(css);
+
+	if (idx < 0)
+		return;
+	mutex_lock(&uclamp_assist_mutex);
+	old = uclamp_assist_capture_locked(idx, css);
+	mutex_unlock(&uclamp_assist_mutex);
+	if (old)
+		css_put(old);
+}
+
+static void uclamp_assist_save_percent(struct cgroup_subsys_state *css,
+				      enum uclamp_id clamp_id, s64 percent)
+{
+	struct cgroup_subsys_state *old = NULL;
+	int idx = uclamp_assist_index(css);
+
+	if (idx < 0)
+		return;
+	mutex_lock(&uclamp_assist_mutex);
+	old = uclamp_assist_capture_locked(idx, css);
+	uclamp_assist_saved[idx].percent[clamp_id] = percent;
+	uclamp_assist_saved[idx].percent_valid[clamp_id] = true;
+	mutex_unlock(&uclamp_assist_mutex);
+	if (old)
+		css_put(old);
+}
+
+static void uclamp_assist_save_latency(struct cgroup_subsys_state *css,
+				      u64 latency_sensitive)
+{
+	struct cgroup_subsys_state *old = NULL;
+	int idx = uclamp_assist_index(css);
+
+	if (idx < 0)
+		return;
+	mutex_lock(&uclamp_assist_mutex);
+	old = uclamp_assist_capture_locked(idx, css);
+	uclamp_assist_saved[idx].latency_sensitive = latency_sensitive;
+	uclamp_assist_saved[idx].latency_valid = true;
+	mutex_unlock(&uclamp_assist_mutex);
+	if (old)
+		css_put(old);
+}
+
+/*
+ * Snapshot the saved state with a css reference on every group, so
+ * replay/apply can run without uclamp_assist_mutex (the write
+ * wrapper takes uclamp_mutex). Caller puts the references.
+ */
+static void
+uclamp_assist_snapshot(struct uclamp_assist_saved *snap)
+{
+	int i;
+
+	mutex_lock(&uclamp_assist_mutex);
+	memcpy(snap, uclamp_assist_saved, sizeof(uclamp_assist_saved));
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		if (snap[i].css)
+			css_get(snap[i].css);
+	}
+	mutex_unlock(&uclamp_assist_mutex);
+}
+
+static void uclamp_assist_snapshot_put(struct uclamp_assist_saved *snap)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		if (snap[i].css)
+			css_put(snap[i].css);
+	}
+}
+
+static void uclamp_assist_apply_percent(struct cgroup_subsys_state *css,
+					enum uclamp_id clamp_id, s64 percent)
+{
+	char buf[16];
+
+	if (percent >= UCLAMP_PERCENT_SCALE)
+		strscpy(buf, "max", sizeof(buf));
+	else
+		snprintf(buf, sizeof(buf), "%lld.%0*lld",
+			 percent / POW10(UCLAMP_PERCENT_SHIFT),
+			 UCLAMP_PERCENT_SHIFT,
+			 percent % POW10(UCLAMP_PERCENT_SHIFT));
+	cpu_uclamp_write_wrapper(css, buf, clamp_id);
+}
+
+/* 1 -> 0: put back the values init wrote while locked */
+static void uclamp_assist_replay_saved(void)
+{
+	struct uclamp_assist_saved snap[ARRAY_SIZE(uclamp_assist_tgts)];
+	int i;
+
+	uclamp_assist_snapshot(snap);
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		struct cgroup_subsys_state *css = snap[i].css;
+
+		if (!css || !(css->flags & CSS_ONLINE))
+			continue;
+		if (snap[i].percent_valid[UCLAMP_MIN])
+			uclamp_assist_apply_percent(css, UCLAMP_MIN,
+						    snap[i].percent[UCLAMP_MIN]);
+		if (snap[i].percent_valid[UCLAMP_MAX])
+			uclamp_assist_apply_percent(css, UCLAMP_MAX,
+						    snap[i].percent[UCLAMP_MAX]);
+		if (snap[i].latency_valid)
+			css_tg(css)->latency_sensitive =
+				(unsigned int)snap[i].latency_sensitive;
+	}
+	uclamp_assist_snapshot_put(snap);
+}
+
+/* 0 -> 1: assist values back on every group we have seen */
+static void uclamp_assist_apply_all(void)
+{
+	struct uclamp_assist_saved snap[ARRAY_SIZE(uclamp_assist_tgts)];
+	int i;
+
+	uclamp_assist_snapshot(snap);
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		const struct uclamp_param *tgt = &uclamp_assist_tgts[i];
+		struct cgroup_subsys_state *css = snap[i].css;
+
+		if (!css || !(css->flags & CSS_ONLINE))
+			continue;
+		cpu_uclamp_write_wrapper(css, tgt->uclamp_min, UCLAMP_MIN);
+		cpu_uclamp_write_wrapper(css, tgt->uclamp_max, UCLAMP_MAX);
+		css_tg(css)->latency_sensitive =
+			(unsigned int)tgt->uclamp_latency_sensitive;
+	}
+	uclamp_assist_snapshot_put(snap);
+}
+
+int proc_uclamp_assist_lock(struct ctl_table *table, int write,
+			    void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	int new_state, old_state, ret;
+
+	if (!write)
+		return proc_dointvec(table, write, buffer, lenp, ppos);
+
+	/* parse into a scratch value first; table bounds are 0..2 */
+	new_state = READ_ONCE(sysctl_uclamp_assist_lock);
+	tmp.data = &new_state;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (ret)
+		return ret;
+
+	mutex_lock(&uclamp_assist_transition_mutex);
+	mutex_lock(&uclamp_assist_mutex);
+	old_state = sysctl_uclamp_assist_lock;
+	if (new_state != old_state)
+		WRITE_ONCE(sysctl_uclamp_assist_lock, new_state);
+	mutex_unlock(&uclamp_assist_mutex);
+
+	if (new_state != old_state) {
+		if (old_state == 1 && new_state == 0)
+			uclamp_assist_replay_saved();
+		else if (old_state == 0 && new_state == 1)
+			uclamp_assist_apply_all();
+		/* to/from 2 deliberately touches nothing */
+	}
+	mutex_unlock(&uclamp_assist_transition_mutex);
+	return 0;
+}
+
 static const struct uclamp_param *
 uclamp_assist_target(struct cgroup_subsys_state *css)
 {
 	int i;
 
-	if (!READ_ONCE(sysctl_uclamp_assist_lock))
+	if (READ_ONCE(sysctl_uclamp_assist_lock) != 1)
 		return NULL;
-	if (!css->cgroup->kn)
+	i = uclamp_assist_index(css);
+	if (i < 0)
 		return NULL;
-	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
-		if (!strcmp(css->cgroup->kn->name,
-			    uclamp_assist_tgts[i].name))
-			return &uclamp_assist_tgts[i];
-	}
-	return NULL;
+	return &uclamp_assist_tgts[i];
 }
 #endif /* CONFIG_UCLAMP_ASSIST */
 
@@ -8525,6 +8752,9 @@ static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
 		if (tgt) {
 			assist_percent = clamp_id == UCLAMP_MIN ?
 				tgt->min_percent : tgt->max_percent;
+			/* remember the ROM value for a later 1 -> 0 */
+			uclamp_assist_save_percent(of_css(of), clamp_id,
+						   req.percent);
 			/* req.percent is scaled by 10^UCLAMP_PERCENT_SHIFT */
 			if (req.percent !=
 			    (s64)assist_percent * POW10(UCLAMP_PERCENT_SHIFT))
@@ -8617,8 +8847,11 @@ static int cpu_uclamp_ls_write_u64(struct cgroup_subsys_state *css,
 	{
 		const struct uclamp_param *tgt = uclamp_assist_target(css);
 
-		if (tgt && ls != tgt->uclamp_latency_sensitive)
-			return 0;
+		if (tgt) {
+			uclamp_assist_save_latency(css, ls);
+			if (ls != tgt->uclamp_latency_sensitive)
+				return 0;
+		}
 	}
 #endif
 	tg = css_tg(css);
@@ -8647,6 +8880,10 @@ static void uclamp_set(struct cgroup_subsys_state *css)
 		const struct uclamp_param *tgt = &uclamp_assist_tgts[i];
 
 		if (!strcmp(css->cgroup->kn->name, tgt->name)) {
+			uclamp_assist_capture(css);
+			/* manual/override state: leave the group alone */
+			if (READ_ONCE(sysctl_uclamp_assist_lock) != 1)
+				return;
 			cpu_uclamp_write_wrapper(css, tgt->uclamp_min,
 						UCLAMP_MIN);
 			cpu_uclamp_write_wrapper(css, tgt->uclamp_max,
