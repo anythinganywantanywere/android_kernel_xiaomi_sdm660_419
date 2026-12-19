@@ -8457,6 +8457,54 @@ static void cpu_uclamp_write_wrapper(struct cgroup_subsys_state *css,
 }
 #endif
 
+#ifdef CONFIG_UCLAMP_ASSIST
+/*
+ * UCLAMP_ASSIST values are applied when the cgroup comes online, but
+ * Android init writes its own cpu.uclamp.* values afterwards and used
+ * to win. While uclamp_assist_lock is on (the default), userspace
+ * writes that would change an assist-managed group are accepted and
+ * ignored, so init does not log errors and the assist values stay.
+ * An explicit override (KTune --allow-uclamp-override) writes 0 to
+ * /proc/sys/kernel/uclamp_assist_lock, applies its value, then
+ * restores 1; the override then stays until reboot.
+ */
+int sysctl_uclamp_assist_lock = 1;
+
+struct uclamp_param {
+	const char *name;
+	const char *uclamp_min;
+	const char *uclamp_max;
+	int min_percent;
+	int max_percent;
+	u64 uclamp_latency_sensitive;
+};
+
+static const struct uclamp_param uclamp_assist_tgts[] = {
+	{ "top-app", "0", "max", 0, 100, 1 },
+	{ "foreground", "0", "80", 0, 80, 0 },
+	{ "dex2oat", "0", "30", 0, 30, 0 },
+	{ "background", "0", "30", 0, 30, 0 },
+	{ "system-background", "0", "50", 0, 50, 0 },
+};
+
+static const struct uclamp_param *
+uclamp_assist_target(struct cgroup_subsys_state *css)
+{
+	int i;
+
+	if (!READ_ONCE(sysctl_uclamp_assist_lock))
+		return NULL;
+	if (!css->cgroup->kn)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		if (!strcmp(css->cgroup->kn->name,
+			    uclamp_assist_tgts[i].name))
+			return &uclamp_assist_tgts[i];
+	}
+	return NULL;
+}
+#endif /* CONFIG_UCLAMP_ASSIST */
+
 static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
 				size_t nbytes, loff_t off,
 				enum uclamp_id clamp_id)
@@ -8467,6 +8515,23 @@ static ssize_t cpu_uclamp_write(struct kernfs_open_file *of, char *buf,
 	req = capacity_from_percent(buf);
 	if (req.ret)
 		return req.ret;
+
+#ifdef CONFIG_UCLAMP_ASSIST
+	{
+		const struct uclamp_param *tgt =
+			uclamp_assist_target(of_css(of));
+		int assist_percent;
+
+		if (tgt) {
+			assist_percent = clamp_id == UCLAMP_MIN ?
+				tgt->min_percent : tgt->max_percent;
+			/* req.percent is scaled by 10^UCLAMP_PERCENT_SHIFT */
+			if (req.percent !=
+			    (s64)assist_percent * POW10(UCLAMP_PERCENT_SHIFT))
+				return nbytes;
+		}
+	}
+#endif
 
 	static_branch_enable(&sched_uclamp_used);
 
@@ -8548,6 +8613,14 @@ static int cpu_uclamp_ls_write_u64(struct cgroup_subsys_state *css,
 
 	if (ls > 1)
 		return -EINVAL;
+#ifdef CONFIG_UCLAMP_ASSIST
+	{
+		const struct uclamp_param *tgt = uclamp_assist_target(css);
+
+		if (tgt && ls != tgt->uclamp_latency_sensitive)
+			return 0;
+	}
+#endif
 	tg = css_tg(css);
 	tg->latency_sensitive = (unsigned int) ls;
 
@@ -8563,38 +8636,24 @@ static u64 cpu_uclamp_ls_read_u64(struct cgroup_subsys_state *css,
 }
 
 #ifdef CONFIG_UCLAMP_ASSIST
-struct uclamp_param {
-	const char *name;
-	const char *uclamp_min;
-	const char *uclamp_max;
-	u64 uclamp_latency_sensitive;
-};
-
 static void uclamp_set(struct cgroup_subsys_state *css)
 {
 	int i;
 
-	static const struct uclamp_param tgts[] = {
-		{ "top-app", "0", "max", 1 },
-		{ "foreground", "0", "80", 0 },
-		{ "dex2oat", "0", "30", 0 },
-		{ "background", "0", "30", 0 },
-		{ "system-background", "0", "50", 0 },
-	};
-
 	if (!css->cgroup->kn)
 		return;
 
-	for (i = 0; i < ARRAY_SIZE(tgts); i++) {
-		const struct uclamp_param *tgt = &tgts[i];
+	for (i = 0; i < ARRAY_SIZE(uclamp_assist_tgts); i++) {
+		const struct uclamp_param *tgt = &uclamp_assist_tgts[i];
 
 		if (!strcmp(css->cgroup->kn->name, tgt->name)) {
 			cpu_uclamp_write_wrapper(css, tgt->uclamp_min,
 						UCLAMP_MIN);
 			cpu_uclamp_write_wrapper(css, tgt->uclamp_max,
 						UCLAMP_MAX);
-			cpu_uclamp_ls_write_u64(css, NULL,
-						tgt->uclamp_latency_sensitive);
+			/* lock would reject this; set the field directly */
+			css_tg(css)->latency_sensitive =
+				(unsigned int)tgt->uclamp_latency_sensitive;
 
 			pr_info("uclamp_assist: setting values for %s: uclamp_min=%s uclamp_max=%s uclamp_latency_sensitive=%llu\n",
 				tgt->name, tgt->uclamp_min, tgt->uclamp_max,
