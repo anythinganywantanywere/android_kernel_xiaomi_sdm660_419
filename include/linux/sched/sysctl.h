@@ -30,6 +30,9 @@ extern unsigned int sysctl_sched_min_granularity;
 extern unsigned int sysctl_sched_sync_hint_enable;
 extern unsigned int sysctl_sched_wakeup_granularity;
 extern unsigned int sysctl_sched_child_runs_first;
+#ifdef CONFIG_UCLAMP_ASSIST
+extern int sysctl_uclamp_assist_lock;
+#endif
 extern int sysctl_sched_skip_headroom;
 extern int sysctl_sched_pelt_multiplier;
 extern int sysctl_sched_hr_scaling;
