@@ -32,6 +32,8 @@ extern unsigned int sysctl_sched_wakeup_granularity;
 extern unsigned int sysctl_sched_child_runs_first;
 #ifdef CONFIG_UCLAMP_ASSIST
 extern int sysctl_uclamp_assist_lock;
+int proc_uclamp_assist_lock(struct ctl_table *table, int write,
+			    void *buffer, size_t *lenp, loff_t *ppos);
 #endif
 extern int sysctl_sched_skip_headroom;
 extern int sysctl_sched_pelt_multiplier;
