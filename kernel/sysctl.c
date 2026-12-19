@@ -424,6 +424,17 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
+#ifdef CONFIG_UCLAMP_ASSIST
+	{
+		.procname	= "uclamp_assist_lock",
+		.data		= &sysctl_uclamp_assist_lock,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &zero,
+		.extra2		= &one,
+	},
+#endif
 	{
 		.procname	= "sched_skip_headroom",
 		.data		= &sysctl_sched_skip_headroom,
